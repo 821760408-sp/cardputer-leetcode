@@ -11,12 +11,16 @@ static unsigned long g_lastRefresh = 0;
 // ── WiFi ─────────────────────────────────────────────────────────────────────
 
 static bool connectWiFi() {
+    Serial.printf("[wifi] connecting to %s\n", WIFI_SSID);
     uiDrawLoading("Connecting to WiFi...");
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     for (int i = 0; i < 24 && WiFi.status() != WL_CONNECTED; i++) {
         delay(500);
     }
-    return WiFi.status() == WL_CONNECTED;
+    bool ok = WiFi.status() == WL_CONNECTED;
+    Serial.printf("[wifi] %s  IP=%s\n", ok ? "OK" : "FAILED",
+                  ok ? WiFi.localIP().toString().c_str() : "-");
+    return ok;
 }
 
 // ── Data refresh ──────────────────────────────────────────────────────────────
@@ -32,7 +36,9 @@ static void doRefresh() {
         }
     }
     uiDrawLoading("Fetching LeetCode data...");
-    lcFetch();
+    Serial.println("[lc] fetching...");
+    bool ok = lcFetch();
+    Serial.printf("[lc] %s  err=%s\n", ok ? "OK" : "FAIL", g_lc.errorMsg);
     g_lastRefresh = millis();
     g_needRefresh = false;
 }
@@ -54,11 +60,28 @@ static void drawScreen() {
 // ── Arduino entry points ──────────────────────────────────────────────────────
 
 void setup() {
-    auto cfg = M5.config();
-    M5Cardputer.begin(cfg, true);
+    // Use no-arg begin — M5Cardputer_Class configures its own peripherals
+    M5Cardputer.begin();
+
+    Serial.begin(115200);
+    delay(200);  // give USB CDC time to enumerate
+    Serial.println("\n=== Cardputer LeetCode boot ===");
+
     M5Cardputer.Display.setBrightness(128);
 
+    // Flash red then black so we can confirm the display is alive
+    M5Cardputer.Display.fillScreen(TFT_RED);
+    delay(400);
+    M5Cardputer.Display.fillScreen(TFT_BLACK);
+
+    Serial.printf("[display] %d x %d\n",
+                  M5Cardputer.Display.width(),
+                  M5Cardputer.Display.height());
+
     uiInit();
+    Serial.printf("[canvas]  %d x %d, ptr=%p\n",
+                  canvas.width(), canvas.height(),
+                  canvas.getBuffer());
 
     if (!connectWiFi()) {
         uiDrawError("WiFi connection failed.\nCheck WIFI_SSID / PASSWORD.");

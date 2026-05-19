@@ -5,11 +5,16 @@
 #define WIFI_PASSWORD   "YOUR_WIFI_PASSWORD"
 
 // ── LeetCode ──────────────────────────────────────────────────────────────────
+// Your LeetCode username (the slug in leetcode.com/u/<username>)
 #define LC_USERNAME     "your_leetcode_username"
 
-// Optional: session cookie for private-profile fields (contest rating, etc.)
+// Cloudflare Worker proxy URL — deploy worker/ then paste your .workers.dev URL.
+// e.g. "https://cardputer-lc-proxy.YOUR_SUBDOMAIN.workers.dev"
+#define PROXY_URL       "https://cardputer-lc-proxy.YOUR_SUBDOMAIN.workers.dev"
+
+// Optional: LeetCode session cookie for private-profile data.
 // Browser → DevTools → Application → Cookies → leetcode.com → LEETCODE_SESSION
-// Leave empty for public-data-only mode.
+// Leave empty "" for public data only.
 #define LC_SESSION      ""
 
 // ── Refresh ───────────────────────────────────────────────────────────────────

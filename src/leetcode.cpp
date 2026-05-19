@@ -1,35 +1,45 @@
 #include "leetcode.h"
 #include "config.h"
+#include "certs.h"
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 
 LCData g_lc = {};
 
-static const char* GQL_URL = "https://leetcode.com/graphql";
+// Requests go through the Cloudflare Worker proxy (see config.h + worker/)
+#define GQL_URL PROXY_URL
 
-// One combined request: allQuestionsCount + user stats + calendar
-static const char* Q_MAIN =
-    "{\"query\":\"query($u:String!){allQuestionsCount{difficulty count}"
+// Stats + ranking (no calendar — avoids the optional-year issue)
+static const char* Q_STATS =
+    "{\"operationName\":\"userStats\","
+    "\"query\":\"query userStats($u:String!){"
+    "allQuestionsCount{difficulty count}"
     "matchedUser(username:$u){profile{ranking}"
-    "submitStats:submitStatsGlobal{acSubmissionNum{difficulty count}}"
-    "userCalendar{streak totalActiveDays}}}\","
-    "\"variables\":{\"username\":\"%s\"}}";
+    "submitStats:submitStatsGlobal{acSubmissionNum{difficulty count}}}}\","
+    "\"variables\":{\"u\":\"%s\"}}";
 
-// Recent accepted submissions (limit hard-coded to 5)
+// Calendar: year is required by LeetCode's schema
+static const char* Q_CAL =
+    "{\"operationName\":\"userCal\","
+    "\"query\":\"query userCal($u:String!,$y:Int){"
+    "matchedUser(username:$u){userCalendar(year:$y){streak totalActiveDays}}}\","
+    "\"variables\":{\"u\":\"%s\",\"year\":%d}}";
+
+// Recent accepted submissions
 static const char* Q_RECENT =
-    "{\"query\":\"query($u:String!){recentAcSubmissionList(username:$u,limit:5)"
-    "{title lang timestamp}}\","
-    "\"variables\":{\"username\":\"%s\"}}";
+    "{\"operationName\":\"recentAc\","
+    "\"query\":\"query recentAc($u:String!){"
+    "recentAcSubmissionList(username:$u,limit:5){title lang timestamp}}\","
+    "\"variables\":{\"u\":\"%s\"}}";
 
 // ---------------------------------------------------------------------------
 
-static bool gqlPost(const char* queryTpl, String& out) {
-    char body[512];
-    snprintf(body, sizeof(body), queryTpl, LC_USERNAME);
+static bool gqlPost(const char* body, String& out) {
+    Serial.printf("[gql] -> %s\n", body);
 
     WiFiClientSecure sec;
-    sec.setInsecure();  // skip cert verification — fine for read-only public API
+    sec.setCACert(ISRG_ROOT_X1);
 
     HTTPClient http;
     if (!http.begin(sec, GQL_URL)) {
@@ -37,23 +47,17 @@ static bool gqlPost(const char* queryTpl, String& out) {
         return false;
     }
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("Accept",       "application/json");
-    http.addHeader("Referer",      "https://leetcode.com");
-    http.addHeader("User-Agent",   "Mozilla/5.0 (Cardputer)");
     if (strlen(LC_SESSION) > 0) {
-        http.addHeader("Cookie", String("LEETCODE_SESSION=") + LC_SESSION);
+        http.addHeader("X-LC-Session", LC_SESSION);  // worker forwards this as Cookie
     }
-    http.setTimeout(12000);
+    http.setTimeout(25000);
 
     int code = http.POST(body);
-    if (code == 200) {
-        out = http.getString();
-        http.end();
-        return true;
-    }
-    out = String("HTTP ") + code;
+    out = http.getString();
     http.end();
-    return false;
+
+    Serial.printf("[gql] <- %d  %s\n", code, out.c_str());
+    return (code == 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -62,31 +66,32 @@ bool lcFetch() {
     g_lc.hasError = false;
     strlcpy(g_lc.username, LC_USERNAME, sizeof(g_lc.username));
 
-    // ── Query 1: stats + rank + streak ──────────────────────────────────────
-    String resp1;
-    if (!gqlPost(Q_MAIN, resp1)) {
-        g_lc.hasError = true;
-        snprintf(g_lc.errorMsg, sizeof(g_lc.errorMsg), "API: %s", resp1.c_str());
-        return false;
-    }
-
+    // ── Query 1: stats + rank ────────────────────────────────────────────────
     {
-        JsonDocument doc;
-        if (deserializeJson(doc, resp1) != DeserializationError::Ok) {
+        char body[512];
+        snprintf(body, sizeof(body), Q_STATS, LC_USERNAME);
+        String resp;
+        if (!gqlPost(body, resp)) {
             g_lc.hasError = true;
-            strlcpy(g_lc.errorMsg, "JSON parse failed (stats)", sizeof(g_lc.errorMsg));
+            snprintf(g_lc.errorMsg, sizeof(g_lc.errorMsg), "stats: HTTP err");
             return false;
         }
 
-        auto user = doc["data"]["matchedUser"];
+        JsonDocument doc;
+        if (deserializeJson(doc, resp) != DeserializationError::Ok) {
+            g_lc.hasError = true;
+            strlcpy(g_lc.errorMsg, "stats: JSON parse fail", sizeof(g_lc.errorMsg));
+            return false;
+        }
+
+        JsonVariant user = doc["data"]["matchedUser"];
         if (user.isNull()) {
             g_lc.hasError = true;
             snprintf(g_lc.errorMsg, sizeof(g_lc.errorMsg),
-                     "User '%s' not found", LC_USERNAME);
+                     "user '%s' not found", LC_USERNAME);
             return false;
         }
 
-        // Total problems per difficulty
         for (JsonObject q : doc["data"]["allQuestionsCount"].as<JsonArray>()) {
             const char* d = q["difficulty"];
             int cnt = q["count"];
@@ -95,7 +100,6 @@ bool lcFetch() {
             else if (!strcmp(d, "Hard"))   g_lc.hTotal = cnt;
         }
 
-        // Solved per difficulty
         for (JsonObject item : user["submitStats"]["acSubmissionNum"].as<JsonArray>()) {
             const char* d = item["difficulty"];
             int cnt = item["count"];
@@ -104,24 +108,43 @@ bool lcFetch() {
             else if (!strcmp(d, "Hard"))   g_lc.hSolved = cnt;
         }
 
-        g_lc.globalRank      = user["profile"]["ranking"].as<long>();
-        g_lc.streak          = user["userCalendar"]["streak"]          | 0;
-        g_lc.totalActiveDays = user["userCalendar"]["totalActiveDays"] | 0;
+        g_lc.globalRank = user["profile"]["ranking"].as<long>();
     }
 
-    // ── Query 2: recent submissions (non-fatal if it fails) ─────────────────
-    String resp2;
-    g_lc.recentCount = 0;
-    if (gqlPost(Q_RECENT, resp2)) {
-        JsonDocument doc;
-        if (deserializeJson(doc, resp2) == DeserializationError::Ok) {
-            for (JsonObject sub :
-                 doc["data"]["recentAcSubmissionList"].as<JsonArray>()) {
-                if (g_lc.recentCount >= LC_MAX_RECENT) break;
-                Submission& s = g_lc.recent[g_lc.recentCount++];
-                strlcpy(s.title, sub["title"] | "",  LC_TITLE_LEN);
-                strlcpy(s.lang,  sub["lang"]  | "",  LC_LANG_LEN);
-                s.ts = sub["timestamp"].as<unsigned long>();
+    // ── Query 2: calendar / streak (non-fatal) ───────────────────────────────
+    {
+        // Use current year — ESP32 has no RTC so we pass a fixed recent year;
+        // LeetCode returns the active-year data regardless.
+        char body[512];
+        snprintf(body, sizeof(body), Q_CAL, LC_USERNAME, 2025);
+        String resp;
+        if (gqlPost(body, resp)) {
+            JsonDocument doc;
+            if (deserializeJson(doc, resp) == DeserializationError::Ok) {
+                JsonVariant cal = doc["data"]["matchedUser"]["userCalendar"];
+                g_lc.streak          = cal["streak"]          | 0;
+                g_lc.totalActiveDays = cal["totalActiveDays"] | 0;
+            }
+        }
+    }
+
+    // ── Query 3: recent submissions (non-fatal) ──────────────────────────────
+    {
+        char body[256];
+        snprintf(body, sizeof(body), Q_RECENT, LC_USERNAME);
+        String resp;
+        g_lc.recentCount = 0;
+        if (gqlPost(body, resp)) {
+            JsonDocument doc;
+            if (deserializeJson(doc, resp) == DeserializationError::Ok) {
+                for (JsonObject sub :
+                     doc["data"]["recentAcSubmissionList"].as<JsonArray>()) {
+                    if (g_lc.recentCount >= LC_MAX_RECENT) break;
+                    Submission& s = g_lc.recent[g_lc.recentCount++];
+                    strlcpy(s.title, sub["title"] | "", LC_TITLE_LEN);
+                    strlcpy(s.lang,  sub["lang"]  | "", LC_LANG_LEN);
+                    s.ts = sub["timestamp"].as<unsigned long>();
+                }
             }
         }
     }
